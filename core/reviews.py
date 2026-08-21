@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import html as html_lib
 import io
 import json
+import os
 import re
+import shutil
 import time
+import xml.etree.ElementTree as ET
 from urllib.parse import unquote
 from dataclasses import dataclass
 from typing import Any
@@ -93,7 +97,7 @@ def _nested_author(entry: dict[str, Any]) -> str:
 
 
 def _rss_candidate_urls(app_id: str, page: int) -> list[str]:
-    """Known legacy Apple customer-review RSS URL shapes."""
+    """Known legacy Apple customer-review RSS JSON URL shapes."""
     urls = [
         f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json",
         f"https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json",
@@ -104,13 +108,63 @@ def _rss_candidate_urls(app_id: str, page: int) -> list[str]:
     return urls
 
 
-def _extract_media_api_token(page_html: str) -> str:
-    """Extract Apple's web Media API token from App Store HTML.
+def _rss_xml_candidate_urls(app_id: str, page: int) -> list[str]:
+    """XML variants sometimes remain usable when Apple's JSON shell is empty."""
+    urls = [
+        f"https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/xml",
+        f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/xml",
+        f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/page={page}/sortby=mostrecent/xml",
+    ]
+    if page == 1:
+        urls.append(f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/xml")
+    return urls
 
-    Apple embeds a percent-encoded JSON config in a meta tag. The token is used
-    by the App Store web experience to call amp-api.apps.apple.com. We only
-    extract configuration from the page; review text itself is retrieved from
-    the JSON reviews endpoint rather than scraped from visible HTML.
+
+def _parse_rss_xml_reviews(xml_text: str, source_url: str) -> list[dict[str, Any]]:
+    """Parse Apple's Atom customer-review XML into the project review schema."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    atom = "{http://www.w3.org/2005/Atom}"
+    im = "{http://itunes.apple.com/rss}"
+
+    def text(node: ET.Element, path: str) -> str:
+        found = node.find(path)
+        return (found.text or "").strip() if found is not None and found.text else ""
+
+    result: list[dict[str, Any]] = []
+    entries = root.findall(f"{atom}entry") or root.findall("entry")
+    for entry in entries:
+        rating = text(entry, f"{im}rating")
+        content = text(entry, f"{atom}content") or text(entry, "content")
+        if not rating or not content:
+            continue
+        author = ""
+        author_node = entry.find(f"{atom}author") or entry.find("author")
+        if author_node is not None:
+            author = text(author_node, f"{atom}name") or text(author_node, "name")
+        result.append({
+            "review_id": text(entry, f"{atom}id") or text(entry, "id"),
+            "rating": rating,
+            "title": text(entry, f"{atom}title") or text(entry, "title"),
+            "content": content,
+            "author": author,
+            "version": text(entry, f"{im}version"),
+            "updated": text(entry, f"{atom}updated") or text(entry, "updated"),
+            "country": "us",
+            "source": source_url,
+        })
+    return result
+
+
+def _extract_media_api_token(page_html: str) -> str:
+    """Extract an Apple web Media API token from several known page shapes.
+
+    Older App Store builds exposed a percent-encoded environment meta tag.
+    Newer builds may move the same token into bootstrap JSON. We support both
+    and only accept generic JWT candidates that identify Apple's web player.
     """
     patterns = [
         r'<meta[^>]+name=["\']web-experience-app/config/environment["\'][^>]+content=["\']([^"\']+)["\']',
@@ -128,14 +182,49 @@ def _extract_media_api_token(page_html: str) -> str:
         token = ((config.get("MEDIA_API") or {}).get("token") or "").strip()
         if token:
             return token
-    raise ReviewInputError("Could not extract Apple's web Media API token from App Store HTML.")
 
+    # Search bootstrap/script JSON after HTML and URL decoding. This catches
+    # moves of MEDIA_API without assuming one exact tag name.
+    decoded = html_lib.unescape(page_html)
+    for _ in range(2):
+        decoded = unquote(decoded)
+    media_patterns = [
+        r'["\']MEDIA_API["\']\s*:\s*\{[^{}]{0,1200}?["\']token["\']\s*:\s*["\']([^"\']+)["\']',
+        r'["\']mediaApi["\']\s*:\s*\{[^{}]{0,1200}?["\']token["\']\s*:\s*["\']([^"\']+)["\']',
+    ]
+    for pattern in media_patterns:
+        m = re.search(pattern, decoded, flags=re.IGNORECASE | re.DOTALL)
+        if m and m.group(1).count(".") == 2:
+            return m.group(1).strip()
 
-def _fetch_media_api_token(session: requests.Session, app_id: str) -> tuple[str, str]:
-    """Fetch a reusable short-lived Media API token from Apple-hosted HTML."""
+    # Last HTML-only fallback: inspect JWTs but accept only Apple's web-player
+    # identity, avoiding unrelated session/analytics tokens.
+    jwt_candidates = re.findall(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}', decoded)
+    for token in jwt_candidates:
+        try:
+            h64, p64, _ = token.split(".", 2)
+            def decode_part(part: str) -> dict[str, Any]:
+                part += "=" * (-len(part) % 4)
+                return json.loads(base64.urlsafe_b64decode(part.encode()).decode("utf-8"))
+            header = decode_part(h64)
+            payload = decode_part(p64)
+            kid = str(header.get("kid", "")).lower()
+            issuer = str(payload.get("iss", "")).lower()
+            if "webplay" in kid or "ampwebplay" in issuer:
+                return token
+        except Exception:
+            continue
+
+    raise ReviewInputError("Could not extract Apple's web Media API token from App Store HTML/bootstrap data.")
+
+def _fetch_media_api_token_from_html(session: requests.Session, app_id: str) -> tuple[str, str]:
+    """Try the older App Store web config token path.
+
+    Apple has changed this page several times. Keep this as a cheap first
+    attempt, but do not rely on it as the only live path.
+    """
     token_pages = [
         f"https://apps.apple.com/us/app/id{app_id}",
-        "https://apps.apple.com/404",
         "https://apps.apple.com/story/id1538632801",
         "https://apps.apple.com/us/app/facebook/id284882215",
     ]
@@ -148,8 +237,163 @@ def _fetch_media_api_token(session: requests.Session, app_id: str) -> tuple[str,
             return token, response.url
         except Exception as exc:
             errors.append(f"{url}: {type(exc).__name__}: {exc}")
-    raise ReviewInputError("Failed to obtain Apple Media API token. " + " | ".join(errors))
+    raise ReviewInputError("HTML token extraction failed. " + " | ".join(errors))
 
+
+def _fetch_media_api_token_via_browser(app_id: str) -> tuple[str, str, str]:
+    """Capture the App Store web review request from a real browser.
+
+    Modern apps.apple.com builds no longer consistently expose MEDIA_API.token
+    in HTML. The web app still has to make an authenticated structured review
+    request, so we let the installed Edge/Chrome execute Apple's own code and
+    capture the Authorization header from that request. No visible review text
+    is scraped from the DOM.
+
+    Returns: (bearer_token, token_source_url, reviews_endpoint)
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:
+        raise ReviewInputError(
+            "Browser fallback needs the 'playwright' package. Run pip install -r requirements.txt."
+        ) from exc
+
+    capture: dict[str, str] = {"token": "", "request_url": ""}
+    launch_errors: list[str] = []
+    target = f"https://apps.apple.com/us/app/id{app_id}?see-all=reviews"
+
+    def is_review_request(url: str) -> bool:
+        u = (url or "").lower()
+        return (
+            f"/apps/{app_id}/reviews" in u
+            and "apple.com" in u
+            and ("amp-api" in u or "api-edge" in u or "/v1/catalog/" in u)
+        )
+
+    with sync_playwright() as pw:
+        attempts: list[tuple[str, dict[str, Any]]] = [
+            ("Microsoft Edge", {"channel": "msedge"}),
+            ("Google Chrome", {"channel": "chrome"}),
+        ]
+
+        # Channel discovery normally finds Windows Edge/Chrome, but explicit
+        # executable paths make the fallback resilient to unusual installations.
+        explicit_candidates = [
+            ("Microsoft Edge (Program Files x86)", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            ("Microsoft Edge (Program Files)", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            ("Google Chrome (Program Files)", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ("Google Chrome (Program Files x86)", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ]
+        for name, exe in explicit_candidates:
+            if os.path.exists(exe):
+                attempts.append((name, {"executable_path": exe}))
+
+        for cmd in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser"):
+            exe = shutil.which(cmd)
+            if exe:
+                attempts.append((f"system {cmd}", {"executable_path": exe}))
+
+        attempts.append(("Playwright Chromium", {}))
+
+        for browser_name, launch_kwargs in attempts:
+            browser = None
+            try:
+                browser = pw.chromium.launch(headless=True, **launch_kwargs)
+                context = browser.new_context(
+                    locale="en-US",
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
+                    ),
+                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                )
+                page = context.new_page()
+
+                def on_request(request):
+                    if not is_review_request(request.url):
+                        return
+                    try:
+                        headers = request.all_headers()
+                    except Exception:
+                        headers = request.headers
+                    auth = (headers.get("authorization") or headers.get("Authorization") or "").strip()
+                    if auth.lower().startswith("bearer "):
+                        capture["token"] = auth.split(" ", 1)[1].strip()
+                        capture["request_url"] = request.url
+
+                page.on("request", on_request)
+                page.goto(target, wait_until="domcontentloaded", timeout=45000)
+
+                # The reviews request may be lazy. Give Apple's JS time, scroll,
+                # and click a see-all link if the page rendered one.
+                page.wait_for_timeout(3500)
+                for _ in range(4):
+                    if capture["token"]:
+                        break
+                    page.mouse.wheel(0, 2400)
+                    page.wait_for_timeout(1200)
+
+                if not capture["token"]:
+                    try:
+                        links = page.locator('a[href*="see-all=reviews"]')
+                        if links.count() > 0:
+                            links.first.click(timeout=5000)
+                            page.wait_for_timeout(5000)
+                    except Exception:
+                        pass
+
+                # Some responses are delayed until after initial rendering.
+                if not capture["token"]:
+                    page.wait_for_timeout(4000)
+
+                if capture["token"]:
+                    request_url = capture["request_url"]
+                    endpoint = request_url.split("?", 1)[0]
+                    context.close()
+                    browser.close()
+                    return capture["token"], request_url, endpoint
+
+                current = page.url
+                context.close()
+                browser.close()
+                launch_errors.append(
+                    f"{browser_name}: App Store loaded ({current}) but no structured reviews request was observed"
+                )
+            except Exception as exc:
+                launch_errors.append(f"{browser_name}: {type(exc).__name__}: {exc}")
+                try:
+                    if browser is not None:
+                        browser.close()
+                except Exception:
+                    pass
+
+    raise ReviewInputError(
+        "Could not capture Apple's web review API authorization with an installed browser. "
+        + " | ".join(launch_errors)
+    )
+
+
+def _fetch_media_api_access(session: requests.Session, app_id: str) -> tuple[str, str, str]:
+    """Resolve a usable token and reviews endpoint.
+
+    First try the historic HTML config because it is fast. If Apple no longer
+    embeds the token, fall back to observing the structured request generated by
+    the real App Store web application in Edge/Chrome.
+    """
+    html_error = ""
+    try:
+        token, source = _fetch_media_api_token_from_html(session, app_id)
+        return token, source, f"https://amp-api.apps.apple.com/v1/catalog/us/apps/{app_id}/reviews"
+    except Exception as exc:
+        html_error = f"{type(exc).__name__}: {exc}"
+
+    try:
+        return _fetch_media_api_token_via_browser(app_id)
+    except Exception as exc:
+        raise ReviewInputError(
+            "Failed to obtain Apple web review API authorization. "
+            f"HTML method: {html_error} | Browser method: {type(exc).__name__}: {exc}"
+        ) from exc
 
 def _collect_amp_reviews(
     session: requests.Session,
@@ -162,10 +406,11 @@ def _collect_amp_reviews(
     source_urls: list[str] = []
     reviews: list[dict[str, Any]] = []
 
-    token, token_source = _fetch_media_api_token(session, app_id)
-    warnings.append(f"Legacy Apple RSS was empty; switched to Apple web Media API. Token source: {token_source}")
-
-    endpoint = f"https://amp-api.apps.apple.com/v1/catalog/us/apps/{app_id}/reviews"
+    token, token_source, endpoint = _fetch_media_api_access(session, app_id)
+    warnings.append(
+        "Legacy Apple RSS was empty; switched to Apple web Media API structured review endpoint. "
+        f"Authorization source: {token_source}"
+    )
     per_page = 20
     for page in range(1, pages + 1):
         offset = (page - 1) * per_page
@@ -186,7 +431,7 @@ def _collect_amp_reviews(
             response = session.get(endpoint, params=params, headers=headers, timeout=20)
             # Token can expire/change. Refresh once on auth failure.
             if response.status_code in (401, 403):
-                token, token_source = _fetch_media_api_token(session, app_id)
+                token, token_source, endpoint = _fetch_media_api_access(session, app_id)
                 headers["Authorization"] = f"Bearer {token}"
                 response = session.get(endpoint, params=params, headers=headers, timeout=20)
             response.raise_for_status()
@@ -282,10 +527,32 @@ def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.6) 
                 failures.append(f"route {candidate_index}: {type(exc).__name__}: {exc}")
 
         if not page_entries:
+            xml_failures: list[str] = []
+            xml_reviews: list[dict[str, Any]] = []
+            for xml_index, xml_url in enumerate(_rss_xml_candidate_urls(app_id, page), start=1):
+                source_urls.append(xml_url)
+                try:
+                    xml_response = session.get(xml_url, timeout=15)
+                    xml_response.raise_for_status()
+                    parsed = _parse_rss_xml_reviews(xml_response.text, xml_url)
+                    if parsed:
+                        xml_reviews = parsed
+                        warnings.append(f"Page {page} used Apple RSS XML fallback route {xml_index}.")
+                        break
+                    xml_failures.append(f"xml route {xml_index}: empty/non-review feed")
+                except Exception as exc:
+                    xml_failures.append(f"xml route {xml_index}: {type(exc).__name__}: {exc}")
+
+            if xml_reviews:
+                reviews.extend(xml_reviews)
+                if page < pages:
+                    time.sleep(sleep_seconds)
+                continue
+
             if page == 1:
                 warnings.append(
-                    "Legacy Apple RSS page 1 was empty from all route variants "
-                    f"({'; '.join(failures)}). Trying Apple web Media API next."
+                    "Legacy Apple RSS page 1 was empty in JSON and XML forms "
+                    f"({'; '.join(failures + xml_failures)}). Trying Apple structured web review API next."
                 )
                 amp = _collect_amp_reviews(session, app_id, pages, sleep_seconds)
                 return CollectionResult(
@@ -293,7 +560,10 @@ def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.6) 
                     warnings=warnings + amp.warnings,
                     source_urls=source_urls + amp.source_urls,
                 )
-            warnings.append(f"Legacy RSS page {page} returned no entries ({'; '.join(failures)}).")
+            warnings.append(
+                f"Legacy RSS page {page} returned no entries "
+                f"({'; '.join(failures + xml_failures)})."
+            )
             break
 
         for entry in page_entries:

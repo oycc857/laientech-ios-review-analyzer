@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 
-from core.reviews import collect_us_reviews, extract_app_id
+from core.reviews import ReviewInputError, collect_us_reviews, extract_app_id
 
 
 def main() -> int:
@@ -18,8 +18,19 @@ def main() -> int:
 
     app_id = extract_app_id(args.url)
     print(f"App ID: {app_id}")
-    print("Trying Apple live collector (RSS -> web Media API fallback)...")
-    result = collect_us_reviews(app_id, pages=args.pages, sleep_seconds=0.2)
+    print("Trying Apple live collector (RSS JSON -> RSS XML -> web Media API/browser fallback)...")
+    try:
+        result = collect_us_reviews(app_id, pages=args.pages, sleep_seconds=0.2)
+    except ReviewInputError as exc:
+        print("\nLIVE COLLECTION FAILED")
+        print(f"Reason: {exc}")
+        print("\nTip: the browser fallback uses installed Microsoft Edge/Chrome and does not scrape visible review cards.")
+        print("Run: .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
+        return 1
+    except Exception as exc:
+        print("\nLIVE COLLECTION FAILED")
+        print(f"Unexpected error: {type(exc).__name__}: {exc}")
+        return 1
 
     print(f"\nReviews collected: {len(result.reviews)}")
     if result.warnings:

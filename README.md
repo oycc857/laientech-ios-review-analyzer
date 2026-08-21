@@ -286,3 +286,9 @@ A reasonable implementation sequence for discussion in the interview is:
 7. add tests and README.
 
 This keeps the project easy to explain and avoids unnecessary architecture for a skills assessment.
+
+### Live collection fallback note (2026)
+
+Apple's legacy customer-review RSS can return an empty 200 response for some apps/IPs. The collector therefore tries JSON RSS, XML RSS, and then the structured review request used by the App Store web application. If the HTML no longer exposes the short-lived Media API token, the project uses Playwright with an installed Microsoft Edge/Chrome browser to observe Apple's own structured `/reviews` request and reuse its authorization. It does **not** parse visible review-card text from the DOM.
+
+On Windows, Edge is normally already installed; `pip install -r requirements.txt` installs the Playwright Python driver.
