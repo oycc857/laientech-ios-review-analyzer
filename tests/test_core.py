@@ -90,3 +90,73 @@ def test_live_collector_falls_back_when_first_apple_route_is_empty(monkeypatch):
     assert result.reviews[0]["review_id"] == "r-live-1"
     assert "page=1/id=839285684" in result.reviews[0]["source"]
     assert any("fallback route 2" in w for w in result.warnings)
+
+
+
+def test_extract_media_api_token_from_percent_encoded_meta():
+    from urllib.parse import quote
+    from core.reviews import _extract_media_api_token
+    import json
+
+    cfg = {"MEDIA_API": {"token": "abc.def.ghi"}}
+    encoded = quote(json.dumps(cfg), safe="")
+    html = f'<html><head><meta name="web-experience-app/config/environment" content="{encoded}"></head></html>'
+    assert _extract_media_api_token(html) == "abc.def.ghi"
+
+
+def test_live_collector_uses_amp_api_when_rss_is_empty(monkeypatch):
+    from urllib.parse import quote
+    import json
+    from core import reviews as review_module
+
+    token_meta = quote(json.dumps({"MEDIA_API": {"token": "abc.def.ghi"}}), safe="")
+
+    class FakeResponse:
+        def __init__(self, payload=None, text="", status_code=200, url="https://example.test"):
+            self._payload = payload
+            self.text = text
+            self.status_code = status_code
+            self.url = url
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.calls = []
+        def get(self, url, timeout=15, params=None, headers=None):
+            self.calls.append((url, params, headers))
+            if "itunes.apple.com" in url:
+                return FakeResponse({"feed": {"entry": []}}, url=url)
+            if "apps.apple.com" in url and "amp-api" not in url:
+                page = f'<meta name="web-experience-app/config/environment" content="{token_meta}">' 
+                return FakeResponse(text=page, url=url)
+            if "amp-api.apps.apple.com" in url:
+                return FakeResponse({
+                    "data": [{
+                        "id": "amp-r1",
+                        "type": "user-reviews",
+                        "attributes": {
+                            "review": "Subscription screen is confusing.",
+                            "rating": 2,
+                            "title": "Too many prompts",
+                            "date": "2026-08-20T10:00:00Z",
+                            "userName": "USReviewer",
+                            "isEdited": False,
+                        },
+                    }]
+                }, url="https://amp-api.apps.apple.com/v1/catalog/us/apps/839285684/reviews?offset=0")
+            raise AssertionError(url)
+
+    fake = FakeSession()
+    monkeypatch.setattr(review_module.requests, "Session", lambda: fake)
+    result = review_module.collect_us_reviews("839285684", pages=1, sleep_seconds=0)
+    assert len(result.reviews) == 1
+    assert result.reviews[0]["review_id"] == "amp-r1"
+    assert result.reviews[0]["rating"] == 2
+    assert result.reviews[0]["country"] == "us"
+    assert "amp-api.apps.apple.com" in result.reviews[0]["source"]
+    assert any("web Media API" in w for w in result.warnings)

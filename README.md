@@ -11,7 +11,7 @@ The app is implemented in **Streamlit** so the whole workflow is visible in one 
 ## 1. What is implemented
 
 - Input a valid App Store URL and extract its app ID.
-- Collect **U.S. storefront** reviews from Apple's public customer-reviews RSS JSON feed.
+- Collect **U.S. storefront** reviews with an Apple-hosted two-stage collector: legacy review RSS first, then the App Store web Media API if RSS returns an empty shell.
 - Import evaluator-provided **CSV or JSON** review datasets.
 - Normalize fields, remove empty/invalid rows, deduplicate by ID and normalized text.
 - Use an LLM at runtime for **dynamic topic discovery and evidence-grounded analysis**.
@@ -78,45 +78,59 @@ Focus on subscription friction and workout usability. Prioritize issues with dir
 
 Choose 2-3 pages first to keep the demo fast, then click **Start**.
 
+Before starting the full UI, you can test only the Apple live collector from the project directory:
+
+```bash
+python diagnose_apple.py
+```
+
+A successful run ends with `LIVE COLLECTION OK` and prints one real review. This diagnostic does not call OpenAI.
+
 If external network/model access is unavailable, select **Use bundled cached demo**. That mode always bypasses both Apple collection and OpenAI API calls, even if `.env` contains an API key or placeholder value. The UI explicitly labels that path as a cache and does **not** claim that the current run performed runtime AI analysis.
 
 ## 4. Review data collection
 
 ### Live path
 
-The collector keeps the storefront fixed to `us` and tries a small, bounded set of Apple-hosted customer-review RSS URL shapes. The primary route is:
+The collector is fixed to the **U.S. storefront** and uses two Apple-hosted strategies.
+
+**Stage A — legacy customer-review RSS JSON.** The app first tries a bounded set of historical Apple RSS URL shapes, for example:
 
 ```text
 https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json
 ```
 
-If Apple returns an empty feed for that shape, the collector automatically tries compatible historical path orders such as:
+Apple can now return an HTTP 200 response whose feed contains zero review entries even when the App Store page visibly has reviews. The app therefore treats an empty page 1 as a collector failure, not as proof that the app has zero reviews.
+
+**Stage B — App Store web Media API fallback.** If all RSS variants return an empty page 1, the collector automatically switches to the JSON review endpoint used by the App Store web experience:
 
 ```text
-https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json
+https://amp-api.apps.apple.com/v1/catalog/us/apps/{app_id}/reviews
 ```
+
+That endpoint requires Apple's temporary web Media API bearer token. The collector obtains the token from the percent-encoded `web-experience-app/config/environment` metadata embedded in an Apple-hosted App Store page, then requests review JSON with pagination. Review text is **not** scraped from visible review cards in page HTML.
 
 The implementation:
 
-- caps pages at 10;
-- tries only Apple-hosted RSS route variants, not visible review-card HTML;
-- sleeps briefly between successful pages;
-- records the exact successful source feed URL on every review;
-- surfaces fallback usage, request failures and schema failures to the UI;
-- stops instead of fabricating reviews if all live routes are unavailable.
+- keeps the storefront fixed to `us`;
+- caps the user-selected depth at 10 logical pages;
+- records the exact Apple endpoint URL in each review's `source`;
+- adds a short delay between live page requests;
+- refreshes the Media API token once on 401/403;
+- exposes RSS fallback, token/API failures, empty pages and other limitations in the UI;
+- stops rather than fabricating reviews if all live strategies fail.
 
 ### Why this method
 
-For a public assessment using an arbitrary App Store URL, the RSS customer-review feed is simple and requires no App Store Connect ownership credentials. It is also limited and should be treated as an **undocumented/public feed rather than a stable official contract**.
-
-Apple's official App Store Connect Customer Reviews API is better for owned apps and supports territory/rating filtering, but it requires authorized App Store Connect API access.
+The assessment must work with arbitrary third-party App Store links, so the official App Store Connect Customer Reviews API is not generally usable: it requires App Store Connect authorization for apps owned by the authenticated developer. The web Media API fallback is an undocumented Apple internal endpoint and may change without notice, so the project treats it as a best-effort live source and keeps CSV/JSON import plus a clearly labeled cached demo as resilience paths.
 
 ### Limitations
 
-- The public RSS feed may be unavailable, incomplete or change behavior.
-- It generally exposes only a limited recent page depth.
-- Review coverage is storefront-specific.
-- A live failure never triggers fabricated reviews or fabricated conclusions.
+- Both the legacy RSS feed and the App Store web Media API are not stable public contracts for competitor-review extraction.
+- Review coverage is storefront-specific and may be limited.
+- Apple can throttle or alter these endpoints.
+- The web Media API token is temporary and is fetched at runtime.
+- A live collection failure never triggers fabricated reviews or fabricated conclusions.
 
 ## 5. Import format
 

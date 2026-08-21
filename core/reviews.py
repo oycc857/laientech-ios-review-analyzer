@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html as html_lib
 import io
 import json
 import re
 import time
+from urllib.parse import unquote
 from dataclasses import dataclass
 from typing import Any
 
@@ -91,39 +93,162 @@ def _nested_author(entry: dict[str, Any]) -> str:
 
 
 def _rss_candidate_urls(app_id: str, page: int) -> list[str]:
-    """Known public Apple customer-review RSS URL shapes.
-
-    Apple has historically accepted multiple path orders. In 2026 the legacy
-    feed is inconsistent across apps, so live collection tries a small set of
-    equivalent US-storefront routes before declaring a page empty.
-    """
+    """Known legacy Apple customer-review RSS URL shapes."""
     urls = [
-        # This ordering is used by currently working public implementations.
         f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json",
-        # Older/common variants retained as fallbacks for compatibility.
         f"https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json",
         f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/page={page}/sortby=mostrecent/json",
     ]
     if page == 1:
-        urls.append(
-            f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/json"
-        )
+        urls.append(f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/json")
     return urls
 
 
-def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.35) -> CollectionResult:
-    """Collect US App Store reviews from Apple's public customer-review RSS feed.
+def _extract_media_api_token(page_html: str) -> str:
+    """Extract Apple's web Media API token from App Store HTML.
 
-    The RSS feed is public but legacy/undocumented and may return an empty shell
-    for one URL shape while an equivalent path still works. We therefore try a
-    bounded set of Apple-hosted URL variants for each page and surface the
-    fallback in diagnostics. No visible review-page HTML is scraped.
+    Apple embeds a percent-encoded JSON config in a meta tag. The token is used
+    by the App Store web experience to call amp-api.apps.apple.com. We only
+    extract configuration from the page; review text itself is retrieved from
+    the JSON reviews endpoint rather than scraped from visible HTML.
+    """
+    patterns = [
+        r'<meta[^>]+name=["\']web-experience-app/config/environment["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']web-experience-app/config/environment["\']',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, page_html, flags=re.IGNORECASE)
+        if not match:
+            continue
+        encoded = html_lib.unescape(match.group(1))
+        try:
+            config = json.loads(unquote(encoded))
+        except json.JSONDecodeError:
+            continue
+        token = ((config.get("MEDIA_API") or {}).get("token") or "").strip()
+        if token:
+            return token
+    raise ReviewInputError("Could not extract Apple's web Media API token from App Store HTML.")
+
+
+def _fetch_media_api_token(session: requests.Session, app_id: str) -> tuple[str, str]:
+    """Fetch a reusable short-lived Media API token from Apple-hosted HTML."""
+    token_pages = [
+        f"https://apps.apple.com/us/app/id{app_id}",
+        "https://apps.apple.com/404",
+        "https://apps.apple.com/story/id1538632801",
+        "https://apps.apple.com/us/app/facebook/id284882215",
+    ]
+    errors: list[str] = []
+    for url in token_pages:
+        try:
+            response = session.get(url, timeout=20)
+            response.raise_for_status()
+            token = _extract_media_api_token(response.text)
+            return token, response.url
+        except Exception as exc:
+            errors.append(f"{url}: {type(exc).__name__}: {exc}")
+    raise ReviewInputError("Failed to obtain Apple Media API token. " + " | ".join(errors))
+
+
+def _collect_amp_reviews(
+    session: requests.Session,
+    app_id: str,
+    pages: int,
+    sleep_seconds: float,
+) -> CollectionResult:
+    """Collect reviews from the JSON endpoint used by the App Store web UI."""
+    warnings: list[str] = []
+    source_urls: list[str] = []
+    reviews: list[dict[str, Any]] = []
+
+    token, token_source = _fetch_media_api_token(session, app_id)
+    warnings.append(f"Legacy Apple RSS was empty; switched to Apple web Media API. Token source: {token_source}")
+
+    endpoint = f"https://amp-api.apps.apple.com/v1/catalog/us/apps/{app_id}/reviews"
+    per_page = 20
+    for page in range(1, pages + 1):
+        offset = (page - 1) * per_page
+        params = {
+            "l": "en-US",
+            "offset": offset,
+            "limit": per_page,
+            "platform": "web",
+            "additionalPlatforms": "appletv,ipad,iphone,mac",
+        }
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Origin": "https://apps.apple.com",
+            "Referer": f"https://apps.apple.com/us/app/id{app_id}",
+        }
+        try:
+            response = session.get(endpoint, params=params, headers=headers, timeout=20)
+            # Token can expire/change. Refresh once on auth failure.
+            if response.status_code in (401, 403):
+                token, token_source = _fetch_media_api_token(session, app_id)
+                headers["Authorization"] = f"Bearer {token}"
+                response = session.get(endpoint, params=params, headers=headers, timeout=20)
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as exc:
+            warnings.append(f"Apple web Media API page {page} failed: {type(exc).__name__}: {exc}")
+            break
+
+        data = payload.get("data", [])
+        if not isinstance(data, list):
+            data = []
+        request_url = response.url
+        source_urls.append(request_url)
+        if not data:
+            warnings.append(f"Apple web Media API page {page} returned no review records.")
+            break
+
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            if not isinstance(attrs, dict):
+                attrs = {}
+            body = attrs.get("review") or attrs.get("body") or ""
+            if not str(body).strip():
+                continue
+            reviews.append({
+                "review_id": str(item.get("id", "")),
+                "rating": attrs.get("rating", ""),
+                "title": str(attrs.get("title", "") or ""),
+                "content": str(body),
+                "author": str(attrs.get("userName", attrs.get("reviewerNickname", "")) or ""),
+                "version": str(attrs.get("version", attrs.get("appVersion", "")) or ""),
+                "updated": str(attrs.get("date", attrs.get("createdDate", "")) or ""),
+                "country": "us",
+                "source": request_url,
+            })
+
+        if len(data) < per_page:
+            break
+        if page < pages:
+            time.sleep(sleep_seconds)
+
+    return CollectionResult(reviews=reviews, warnings=warnings, source_urls=source_urls)
+
+
+def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.6) -> CollectionResult:
+    """Collect US App Store reviews with a two-stage Apple-hosted strategy.
+
+    1) Try Apple's legacy customer-review RSS JSON feed because it is simple and
+       unauthenticated when it works.
+    2) If page 1 is an empty RSS shell, automatically use the JSON reviews API
+       used by apps.apple.com itself. A temporary Apple Media API token is
+       extracted from Apple-hosted page configuration; no review text is scraped
+       from visible page HTML.
     """
     pages = max(1, min(int(pages), 10))
     session = requests.Session()
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/153 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153 Safari/537.36",
+        "Accept": "application/json,text/html,text/plain,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
     })
 
@@ -150,28 +275,30 @@ def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.35)
                     page_entries = entries
                     successful_url = url
                     if candidate_index > 1:
-                        warnings.append(
-                            f"Page {page} used Apple RSS fallback route {candidate_index} after an earlier route returned no reviews."
-                        )
+                        warnings.append(f"Page {page} used legacy RSS fallback route {candidate_index}.")
                     break
                 failures.append(f"route {candidate_index}: empty feed")
             except Exception as exc:
                 failures.append(f"route {candidate_index}: {type(exc).__name__}: {exc}")
 
         if not page_entries:
-            warnings.append(
-                f"Page {page} returned no review entries from all Apple RSS routes ({'; '.join(failures)})."
-            )
-            # If the first requested page is empty, later pages are very unlikely
-            # to contain usable data. Avoid needless requests/rate-limit pressure.
             if page == 1:
-                break
-            continue
+                warnings.append(
+                    "Legacy Apple RSS page 1 was empty from all route variants "
+                    f"({'; '.join(failures)}). Trying Apple web Media API next."
+                )
+                amp = _collect_amp_reviews(session, app_id, pages, sleep_seconds)
+                return CollectionResult(
+                    reviews=amp.reviews,
+                    warnings=warnings + amp.warnings,
+                    source_urls=source_urls + amp.source_urls,
+                )
+            warnings.append(f"Legacy RSS page {page} returned no entries ({'; '.join(failures)}).")
+            break
 
         for entry in page_entries:
-            review_id = _label(entry, "id")
             reviews.append({
-                "review_id": review_id,
+                "review_id": _label(entry, "id"),
                 "rating": _label(entry, "im:rating"),
                 "title": _label(entry, "title"),
                 "content": _label(entry, "content"),

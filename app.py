@@ -72,7 +72,7 @@ if start:
             progress.progress(18)
             collected = collect_us_reviews(app_id, pages=pages)
             raw_reviews = collected.reviews
-            source_mode = "Apple US customer-reviews RSS JSON"
+            source_mode = "Apple US live reviews (legacy RSS with App Store web Media API fallback)"
             logs.extend({"level": "warning", "message": w} for w in collected.warnings)
             if raw_reviews:
                 cache_file = ROOT / "sample_output" / f"last_live_reviews_{app_id}.csv"
