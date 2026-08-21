@@ -46,6 +46,9 @@ st.info(
     "The live collector always requests the **US storefront**. Upload mode accepts a compatible CSV/JSON schema and is intended for evaluator-provided unseen datasets."
 )
 
+if use_cached_demo:
+    st.success("Offline cached demo is ON: this run will not call Apple or OpenAI. It uses bundled reviews and bundled analysis output only.")
+
 if start:
     logs: list[dict[str, str]] = []
     progress = st.progress(0)
@@ -87,9 +90,11 @@ if start:
             raise RuntimeError("All rows were removed during cleaning; check the imported schema and review content.")
         logs.append({"level": "info", "message": f"Cleaning kept {len(clean_records)} of {len(raw_reviews)} rows."})
 
-        stage.write("4/7 Running model-driven semantic analysis")
+        stage.write("4/7 Running semantic analysis")
         progress.progress(52)
-        if use_cached_demo and not os.getenv("OPENAI_API_KEY"):
+        if use_cached_demo:
+            # Offline demo mode must be deterministic and network-independent.
+            # Always bypass the model API even if .env contains a real key or a placeholder such as "replace_me".
             cached_path = ROOT / "sample_output" / "cached_analysis.json"
             analysis = json.loads(cached_path.read_text(encoding="utf-8"))
             model_meta = analysis.pop("_model_metadata", {
@@ -97,7 +102,10 @@ if start:
                 "model": "not executed in this run",
                 "api": "offline cache",
             })
-            logs.append({"level": "warning", "message": "No OPENAI_API_KEY found; displaying bundled cached analysis. This run itself is not model-driven."})
+            logs.append({
+                "level": "info",
+                "message": "Offline cached demo enabled: live collection and OpenAI API calls were intentionally skipped.",
+            })
         else:
             analysis, model_meta = run_model_analysis(clean_records, goal, cleaning_stats, model=model)
 

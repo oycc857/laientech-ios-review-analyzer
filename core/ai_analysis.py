@@ -5,7 +5,6 @@ import os
 import re
 from typing import Any
 
-from openai import OpenAI
 
 
 ANALYSIS_SCHEMA_DESCRIPTION = """
@@ -87,6 +86,23 @@ def choose_reviews_for_model(reviews: list[dict[str, Any]], goal: str, max_revie
     return [reviews[min(int(i * step), len(reviews) - 1)] for i in range(max_reviews)]
 
 
+def has_usable_openai_key(api_key: str | None = None) -> bool:
+    """Return False for empty/common placeholder values used in sample .env files."""
+    key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
+    if not key:
+        return False
+    lowered = key.lower()
+    placeholders = {
+        "replace_me", "your_api_key", "your-openai-api-key", "changeme",
+        "sk-replace-me", "sk-your-key-here",
+    }
+    if lowered in placeholders:
+        return False
+    if lowered.startswith(("replace_", "your_")):
+        return False
+    return True
+
+
 def run_model_analysis(
     reviews: list[dict[str, Any]],
     goal: str,
@@ -94,8 +110,11 @@ def run_model_analysis(
     model: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is not configured. Import the cached demo output or configure the API key.")
+    if not has_usable_openai_key(api_key):
+        raise RuntimeError(
+            "OPENAI_API_KEY is missing or still set to a placeholder. "
+            "Either enable 'Use bundled cached demo' for offline testing, or put a real API key in .env."
+        )
 
     selected = choose_reviews_for_model(reviews, goal)
     trimmed = []
@@ -110,6 +129,12 @@ def run_model_analysis(
         })
 
     configured_model = model or os.getenv("OPENAI_MODEL", "gpt-5-mini")
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'openai' package is not installed. Run: pip install -r requirements.txt"
+        ) from exc
     client = OpenAI(api_key=api_key)
     user_payload = {
         "analysis_goal": goal or "Identify the most actionable product problems and plan a small evidence-backed update.",

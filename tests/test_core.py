@@ -1,4 +1,5 @@
 from core.reviews import clean_reviews, dataframe_records, extract_app_id
+from core.ai_analysis import has_usable_openai_key
 from core.validation import validate_traceability
 
 
@@ -40,3 +41,10 @@ def test_traceability_removes_unsupported_finding_and_bad_test():
     assert [t["test_id"] for t in cleaned["test_cases"]] == ["TC1"]
     assert cleaned["test_cases"][0]["source_review_ids"] == ["r1"]
     assert logs
+
+
+def test_placeholder_api_keys_are_not_treated_as_valid():
+    assert not has_usable_openai_key("")
+    assert not has_usable_openai_key("replace_me")
+    assert not has_usable_openai_key("your_api_key")
+    assert has_usable_openai_key("sk-test-value-for-unit-test")

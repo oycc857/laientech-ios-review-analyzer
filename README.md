@@ -78,7 +78,7 @@ Focus on subscription friction and workout usability. Prioritize issues with dir
 
 Choose 2-3 pages first to keep the demo fast, then click **Start**.
 
-If external network/model access is unavailable, select **Use bundled cached demo**. The UI explicitly labels that path as a cache and does **not** claim that the current run performed runtime AI analysis.
+If external network/model access is unavailable, select **Use bundled cached demo**. That mode always bypasses both Apple collection and OpenAI API calls, even if `.env` contains an API key or placeholder value. The UI explicitly labels that path as a cache and does **not** claim that the current run performed runtime AI analysis.
 
 ## 4. Review data collection
 
