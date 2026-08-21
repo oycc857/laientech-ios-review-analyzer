@@ -1,0 +1,152 @@
+{
+  "analysis_mode": "cached_demo",
+  "scope": {
+    "goal": "Demonstrate the evidence-grounded workflow offline using a small cached U.S. App Store subset.",
+    "review_count_used": 6,
+    "scope_notes": [
+      "This is a deliberately small cached subset for offline review, not a substitute for live collection.",
+      "All cached ratings happen to be 5 stars, so star rating is not a reliable proxy for sentiment in this subset."
+    ]
+  },
+  "topics": [
+    {
+      "topic_id": "TOP-001",
+      "name": "Access friction and monetization",
+      "summary": "One review reports strong friction from premium prompts or long ads when trying to start a workout.",
+      "source_review_ids": ["cached-web-001"],
+      "support_count": 1,
+      "confidence": "low",
+      "conflicting_review_ids": ["cached-web-002"],
+      "conflict_summary": "Another reviewer says the free version still provides useful accessible features."
+    },
+    {
+      "topic_id": "TOP-002",
+      "name": "Workout guidance and personalization",
+      "summary": "Reviewers value short sessions and varied workout categories, while one asks for equipment-specific exercise tips.",
+      "source_review_ids": ["cached-web-003", "cached-web-004", "cached-web-005", "cached-web-006"],
+      "support_count": 4,
+      "confidence": "medium",
+      "conflicting_review_ids": [],
+      "conflict_summary": ""
+    },
+    {
+      "topic_id": "TOP-003",
+      "name": "Fitness ecosystem integration",
+      "summary": "One reviewer explicitly asks for Garmin connectivity so completed workouts can be reflected on the watch/app ecosystem.",
+      "source_review_ids": ["cached-web-002"],
+      "support_count": 1,
+      "confidence": "low",
+      "conflicting_review_ids": [],
+      "conflict_summary": ""
+    }
+  ],
+  "findings": [
+    {
+      "finding_id": "F-001",
+      "title": "Workout-start monetization friction deserves investigation",
+      "problem": "A user says they repeatedly encounter premium purchase or a 90-second ad when trying to exercise.",
+      "source_review_ids": ["cached-web-001"],
+      "support_count": 1,
+      "confidence": "low",
+      "conflicting_review_ids": ["cached-web-002"],
+      "uncertainty": "Only one direct complaint exists in the cached subset and another user reports useful free access."
+    },
+    {
+      "finding_id": "F-002",
+      "title": "Users value low-friction guidance for short home workouts",
+      "problem": "Short sessions, visual/audio cues and selectable workout focuses reduce the effort needed to start and follow a routine.",
+      "source_review_ids": ["cached-web-004", "cached-web-005", "cached-web-006"],
+      "support_count": 3,
+      "confidence": "medium",
+      "conflicting_review_ids": [],
+      "uncertainty": "The cached sample is small and strongly positive."
+    }
+  ],
+  "requirements": [
+    {
+      "requirement_id": "REQ-001",
+      "title": "Make free-workout entry friction measurable and controllable",
+      "user_problem": "A user may be blocked or delayed by premium/ad prompts when trying to start a workout.",
+      "description": "Instrument and review the free-user workout-start funnel, then ensure the user can clearly understand and reach eligible free workouts without repeated ambiguous blocking prompts.",
+      "priority": "P1",
+      "target_version": "V1",
+      "source_review_ids": ["cached-web-001", "cached-web-002"],
+      "acceptance_criteria": [
+        "A free user can identify whether a workout is free before starting it.",
+        "When a workout is available for free, the start path does not loop through repeated purchase prompts.",
+        "Ad-gated access, when used, states the ad requirement before playback."
+      ],
+      "assumption": false
+    },
+    {
+      "requirement_id": "REQ-002",
+      "title": "Add optional equipment tips to exercise guidance",
+      "user_problem": "A user wants clearer advice for adapting workouts with common home equipment.",
+      "description": "Allow selected exercise guidance screens to show optional equipment adaptation tips when such guidance is authored and available.",
+      "priority": "P2",
+      "target_version": "V2",
+      "source_review_ids": ["cached-web-003"],
+      "acceptance_criteria": [
+        "An exercise may show an optional tip without hiding the default bodyweight instruction.",
+        "The tip clearly labels the relevant equipment, such as bands or yoga blocks.",
+        "Exercises without authored equipment tips continue to work unchanged."
+      ],
+      "assumption": false
+    }
+  ],
+  "version_plan": [
+    {
+      "version": "V1",
+      "objective": "Reduce ambiguity in the free workout-start path and measure the actual extent of monetization friction.",
+      "requirement_ids": ["REQ-001"],
+      "rationale": "The issue is potentially high impact but weakly evidenced, so V1 favors a bounded UX clarification plus instrumentation rather than a broad monetization redesign."
+    },
+    {
+      "version": "V2",
+      "objective": "Improve exercise guidance with small optional adaptations.",
+      "requirement_ids": ["REQ-002"],
+      "rationale": "The request is concrete but isolated, making it suitable for a lower-priority incremental enhancement."
+    }
+  ],
+  "test_cases": [
+    {
+      "test_id": "TC-001",
+      "requirement_id": "REQ-001",
+      "title": "Free workout can be identified before start",
+      "preconditions": ["User is signed in without an active subscription", "At least one free workout exists"],
+      "steps": ["Open the workout list", "Select a free workout", "Inspect access status before starting"],
+      "expected_result": "The UI clearly indicates that the workout is free and offers a direct start action.",
+      "source_review_ids": ["cached-web-001", "cached-web-002"]
+    },
+    {
+      "test_id": "TC-002",
+      "requirement_id": "REQ-001",
+      "title": "Ad-gated workout states the gate before playback",
+      "preconditions": ["User is signed in without an active subscription", "Selected workout uses ad-gated free access"],
+      "steps": ["Open the workout", "Inspect the start action", "Start the ad-gated path"],
+      "expected_result": "The user sees the ad requirement before playback and does not enter an ambiguous premium/ad loop.",
+      "source_review_ids": ["cached-web-001"]
+    },
+    {
+      "test_id": "TC-003",
+      "requirement_id": "REQ-002",
+      "title": "Equipment tip does not replace default exercise guidance",
+      "preconditions": ["An exercise has an authored band or yoga-block tip"],
+      "steps": ["Open the exercise guidance", "Read the default instruction", "Open the optional equipment tip"],
+      "expected_result": "The bodyweight/default guidance remains available and the optional equipment adaptation is clearly labeled.",
+      "source_review_ids": ["cached-web-003"]
+    }
+  ],
+  "limitations": [
+    "The bundled sample contains only six cached U.S. storefront review excerpts.",
+    "The sample was captured from the App Store review page for offline demonstration rather than from a live RSS run inside this repository build environment.",
+    "The cached subset is not representative enough for release decisions; the normal application path should collect or import a larger dataset."
+  ],
+  "_model_metadata": {
+    "provider": "cached demonstration",
+    "model": "not executed in offline cache mode",
+    "api": "offline cached JSON",
+    "failure_handling": "The UI labels cache mode and does not claim that the current run called a model.",
+    "hallucination_controls": ["review IDs validated deterministically", "unsupported requirements removed unless marked as assumptions"]
+  }
+}
