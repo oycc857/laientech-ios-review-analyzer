@@ -90,17 +90,41 @@ def _nested_author(entry: dict[str, Any]) -> str:
     return ""
 
 
-def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.35) -> CollectionResult:
-    """Collect reviews from Apple's public US customer-reviews RSS JSON feed.
+def _rss_candidate_urls(app_id: str, page: int) -> list[str]:
+    """Known public Apple customer-review RSS URL shapes.
 
-    The endpoint is convenient but not an official App Store Connect API contract,
-    so callers must treat outages, missing pages, and schema drift as expected failure modes.
+    Apple has historically accepted multiple path orders. In 2026 the legacy
+    feed is inconsistent across apps, so live collection tries a small set of
+    equivalent US-storefront routes before declaring a page empty.
+    """
+    urls = [
+        # This ordering is used by currently working public implementations.
+        f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json",
+        # Older/common variants retained as fallbacks for compatibility.
+        f"https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json",
+        f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/page={page}/sortby=mostrecent/json",
+    ]
+    if page == 1:
+        urls.append(
+            f"https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/json"
+        )
+    return urls
+
+
+def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.35) -> CollectionResult:
+    """Collect US App Store reviews from Apple's public customer-review RSS feed.
+
+    The RSS feed is public but legacy/undocumented and may return an empty shell
+    for one URL shape while an equivalent path still works. We therefore try a
+    bounded set of Apple-hosted URL variants for each page and surface the
+    fallback in diagnostics. No visible review-page HTML is scraped.
     """
     pages = max(1, min(int(pages), 10))
     session = requests.Session()
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 LaienTech-Review-Assessment/1.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/153 Safari/537.36",
         "Accept": "application/json,text/plain,*/*",
+        "Cache-Control": "no-cache",
     })
 
     reviews: list[dict[str, Any]] = []
@@ -108,41 +132,60 @@ def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.35)
     source_urls: list[str] = []
 
     for page in range(1, pages + 1):
-        url = f"https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json"
-        source_urls.append(url)
-        try:
-            response = session.get(url, timeout=15)
-            response.raise_for_status()
-            payload = response.json()
-            entries = payload.get("feed", {}).get("entry", [])
-            if isinstance(entries, dict):
-                entries = [entries]
-            if not entries:
-                warnings.append(f"Page {page} returned no review entries.")
-                continue
+        page_entries: list[dict[str, Any]] = []
+        successful_url = ""
+        failures: list[str] = []
 
-            for entry in entries:
-                if "im:rating" not in entry:
-                    continue
-                review_id = _label(entry, "id")
-                reviews.append({
-                    "review_id": review_id,
-                    "rating": _label(entry, "im:rating"),
-                    "title": _label(entry, "title"),
-                    "content": _label(entry, "content"),
-                    "author": _nested_author(entry),
-                    "version": _label(entry, "im:version"),
-                    "updated": _label(entry, "updated"),
-                    "country": "us",
-                    "source": url,
-                })
-        except Exception as exc:  # network and parsing failures are user-visible, not fatal to the whole app
-            warnings.append(f"Page {page} failed: {type(exc).__name__}: {exc}")
+        for candidate_index, url in enumerate(_rss_candidate_urls(app_id, page), start=1):
+            source_urls.append(url)
+            try:
+                response = session.get(url, timeout=15)
+                response.raise_for_status()
+                payload = response.json()
+                entries = payload.get("feed", {}).get("entry", [])
+                if isinstance(entries, dict):
+                    entries = [entries]
+                entries = [e for e in entries if isinstance(e, dict) and "im:rating" in e]
+                if entries:
+                    page_entries = entries
+                    successful_url = url
+                    if candidate_index > 1:
+                        warnings.append(
+                            f"Page {page} used Apple RSS fallback route {candidate_index} after an earlier route returned no reviews."
+                        )
+                    break
+                failures.append(f"route {candidate_index}: empty feed")
+            except Exception as exc:
+                failures.append(f"route {candidate_index}: {type(exc).__name__}: {exc}")
+
+        if not page_entries:
+            warnings.append(
+                f"Page {page} returned no review entries from all Apple RSS routes ({'; '.join(failures)})."
+            )
+            # If the first requested page is empty, later pages are very unlikely
+            # to contain usable data. Avoid needless requests/rate-limit pressure.
+            if page == 1:
+                break
+            continue
+
+        for entry in page_entries:
+            review_id = _label(entry, "id")
+            reviews.append({
+                "review_id": review_id,
+                "rating": _label(entry, "im:rating"),
+                "title": _label(entry, "title"),
+                "content": _label(entry, "content"),
+                "author": _nested_author(entry),
+                "version": _label(entry, "im:version"),
+                "updated": _label(entry, "updated"),
+                "country": "us",
+                "source": successful_url,
+            })
+
         if page < pages:
             time.sleep(sleep_seconds)
 
     return CollectionResult(reviews=reviews, warnings=warnings, source_urls=source_urls)
-
 
 def _read_uploaded_bytes(filename: str, raw: bytes) -> list[dict[str, Any]]:
     lower = filename.lower()

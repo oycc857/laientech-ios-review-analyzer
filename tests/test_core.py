@@ -48,3 +48,45 @@ def test_placeholder_api_keys_are_not_treated_as_valid():
     assert not has_usable_openai_key("replace_me")
     assert not has_usable_openai_key("your_api_key")
     assert has_usable_openai_key("sk-test-value-for-unit-test")
+
+
+def test_live_collector_falls_back_when_first_apple_route_is_empty(monkeypatch):
+    from core import reviews as review_module
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.calls = []
+        def get(self, url, timeout=15):
+            self.calls.append(url)
+            if "/sortBy=mostRecent/page=1/json" in url:
+                return FakeResponse({"feed": {"entry": []}})
+            return FakeResponse({
+                "feed": {
+                    "entry": [{
+                        "id": {"label": "r-live-1"},
+                        "im:rating": {"label": "2"},
+                        "title": {"label": "Needs work"},
+                        "content": {"label": "The workout timer sometimes freezes."},
+                        "author": {"name": {"label": "Tester"}},
+                        "im:version": {"label": "9.1"},
+                        "updated": {"label": "2026-08-20T12:00:00Z"},
+                    }]
+                }
+            })
+
+    fake = FakeSession()
+    monkeypatch.setattr(review_module.requests, "Session", lambda: fake)
+    result = review_module.collect_us_reviews("839285684", pages=1, sleep_seconds=0)
+    assert len(result.reviews) == 1
+    assert result.reviews[0]["review_id"] == "r-live-1"
+    assert "page=1/id=839285684" in result.reviews[0]["source"]
+    assert any("fallback route 2" in w for w in result.warnings)

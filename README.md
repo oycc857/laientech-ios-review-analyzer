@@ -84,7 +84,13 @@ If external network/model access is unavailable, select **Use bundled cached dem
 
 ### Live path
 
-The collector requests this pattern with storefront fixed to `us`:
+The collector keeps the storefront fixed to `us` and tries a small, bounded set of Apple-hosted customer-review RSS URL shapes. The primary route is:
+
+```text
+https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json
+```
+
+If Apple returns an empty feed for that shape, the collector automatically tries compatible historical path orders such as:
 
 ```text
 https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=mostrecent/json
@@ -93,10 +99,11 @@ https://itunes.apple.com/us/rss/customerreviews/page={page}/id={app_id}/sortby=m
 The implementation:
 
 - caps pages at 10;
-- sleeps briefly between pages;
-- records the source feed URL on every review;
-- surfaces request/schema failures to the UI;
-- does not scrape only the visible HTML review cards.
+- tries only Apple-hosted RSS route variants, not visible review-card HTML;
+- sleeps briefly between successful pages;
+- records the exact successful source feed URL on every review;
+- surfaces fallback usage, request failures and schema failures to the UI;
+- stops instead of fabricating reviews if all live routes are unavailable.
 
 ### Why this method
 
