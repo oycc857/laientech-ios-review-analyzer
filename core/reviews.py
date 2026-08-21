@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 
 APP_ID_RE = re.compile(r"id(\d{5,})")
 
@@ -158,6 +159,282 @@ def _parse_rss_xml_reviews(xml_text: str, source_url: str) -> list[dict[str, Any
         })
     return result
 
+
+
+def _coerce_rating(value: Any) -> float | str:
+    """Normalize a rating-like value without inventing one when unavailable."""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return float(value) if 1 <= float(value) <= 5 else ""
+    text = str(value).strip()
+    m = re.search(r"([1-5](?:\.\d+)?)\s*(?:out of 5|stars?|/\s*5)?", text, flags=re.I)
+    if not m:
+        return ""
+    try:
+        rating = float(m.group(1))
+        return rating if 1 <= rating <= 5 else ""
+    except ValueError:
+        return ""
+
+
+def _review_from_mapping(item: dict[str, Any], source_url: str) -> dict[str, Any] | None:
+    """Convert a review-like JSON object from Apple hydration data to our schema."""
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+    if not isinstance(attrs, dict):
+        return None
+
+    body = (
+        attrs.get("review")
+        or attrs.get("body")
+        or attrs.get("text")
+        or attrs.get("content")
+        or attrs.get("reviewText")
+        or ""
+    )
+    if isinstance(body, dict):
+        body = body.get("text") or body.get("value") or body.get("label") or ""
+    body = str(body).strip()
+    if len(body) < 20:
+        return None
+
+    title = attrs.get("title") or attrs.get("reviewTitle") or ""
+    author = (
+        attrs.get("userName")
+        or attrs.get("reviewerNickname")
+        or attrs.get("authorName")
+        or attrs.get("nickname")
+        or ""
+    )
+    if isinstance(attrs.get("author"), dict):
+        author = author or attrs["author"].get("name") or attrs["author"].get("nickname") or ""
+    date = attrs.get("date") or attrs.get("createdDate") or attrs.get("updated") or attrs.get("postedAt") or ""
+    version = attrs.get("version") or attrs.get("appVersion") or attrs.get("reviewedVersion") or ""
+    rating = _coerce_rating(attrs.get("rating") or attrs.get("score") or attrs.get("stars"))
+
+    raw_id = item.get("id") or attrs.get("id") or attrs.get("reviewId") or ""
+    if not raw_id:
+        basis = "|".join([str(author), str(title), body, str(date)])
+        raw_id = "web-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "review_id": str(raw_id),
+        "rating": rating,
+        "title": str(title or "").strip(),
+        "content": body,
+        "author": str(author or "").strip(),
+        "version": str(version or "").strip(),
+        "updated": str(date or "").strip(),
+        "country": "us",
+        "source": source_url,
+    }
+
+
+def _extract_reviews_from_json_tree(obj: Any, source_url: str) -> list[dict[str, Any]]:
+    """Recursively find review-like objects in Apple page hydration JSON."""
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            review = _review_from_mapping(node, source_url)
+            if review:
+                key = review["review_id"] or hashlib.sha1(
+                    (review["title"] + "|" + review["content"]).encode("utf-8")
+                ).hexdigest()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(review)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(obj)
+    return found
+
+
+def _extract_reviews_from_page_html(page_html: str, source_url: str) -> list[dict[str, Any]]:
+    """Extract reviews from Apple's server-rendered review page.
+
+    Preference order is structured hydration JSON, then semantic review-card HTML.
+    This is deliberately a last-resort fallback after Apple's public RSS feed.
+    """
+    soup = BeautifulSoup(page_html, "html.parser")
+    reviews: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    # 1) Structured page hydration / JSON blobs. This is more stable than text scraping
+    # when Apple includes the review objects in server-rendered bootstrap data.
+    for script in soup.find_all("script"):
+        raw = script.string or script.get_text("", strip=True)
+        if not raw or len(raw) < 20:
+            continue
+        raw = html_lib.unescape(raw).strip()
+        candidates = [raw]
+        # Some bootstrap scripts assign JSON to a variable. Try the object/array slice.
+        first_obj = min([i for i in [raw.find("{"), raw.find("[")] if i >= 0], default=-1)
+        if first_obj > 0:
+            candidates.append(raw[first_obj:])
+        for candidate in candidates:
+            try:
+                obj = json.loads(candidate)
+            except Exception:
+                continue
+            for review in _extract_reviews_from_json_tree(obj, source_url):
+                key = review["review_id"] or hashlib.sha1(
+                    (review["title"] + "|" + review["content"]).encode("utf-8")
+                ).hexdigest()
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    reviews.append(review)
+
+    if reviews:
+        return reviews
+
+    # 2) Semantic HTML cards. Apple has changed class names several times, so use
+    # both known legacy classes and inferred containers around review-title headings.
+    candidates: list[Any] = []
+    selectors = [
+        ".we-customer-review",
+        "article",
+        "[data-testid*='review']",
+        "[class*='customer-review']",
+    ]
+    for selector in selectors:
+        try:
+            candidates.extend(soup.select(selector))
+        except Exception:
+            pass
+
+    # Modern server-rendered pages may not keep the old class names. Infer a card by
+    # climbing from h3/h4 review-title headings to the smallest ancestor containing
+    # a date and substantial review text.
+    date_re = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b")
+    for heading in soup.find_all(["h3", "h4"]):
+        title_text = heading.get_text(" ", strip=True)
+        if not title_text or title_text.lower() in {"ratings & reviews", "app privacy", "information"}:
+            continue
+        node = heading
+        for _ in range(6):
+            node = node.parent
+            if node is None:
+                break
+            text = node.get_text(" ", strip=True)
+            if len(text) >= 80 and date_re.search(text):
+                candidates.append(node)
+                break
+
+    for card in candidates:
+        try:
+            full_text = card.get_text(" ", strip=True)
+        except Exception:
+            continue
+        if len(full_text) < 50:
+            continue
+
+        title_el = card.find(["h3", "h4"])
+        title = title_el.get_text(" ", strip=True) if title_el else ""
+        if not title or title.lower() == "ratings & reviews":
+            continue
+
+        # Rating is normally exposed as an accessibility label even when stars are SVG.
+        rating: float | str = ""
+        for star_el in card.find_all(attrs={"aria-label": True}):
+            label = str(star_el.get("aria-label", ""))
+            if re.search(r"out of 5|stars?", label, flags=re.I):
+                rating = _coerce_rating(label)
+                if rating != "":
+                    break
+
+        time_el = card.find("time")
+        updated = ""
+        if time_el is not None:
+            updated = str(time_el.get("datetime") or time_el.get_text(" ", strip=True) or "").strip()
+        if not updated:
+            m = date_re.search(full_text)
+            updated = m.group(0) if m else ""
+
+        author = ""
+        for selector in ["[class*='user']", "[class*='author']", "[data-testid*='author']"]:
+            el = card.select_one(selector)
+            if el:
+                candidate = el.get_text(" ", strip=True)
+                if candidate and candidate != title:
+                    author = candidate
+                    break
+
+        # Pick the longest paragraph/blockquote as the review body. This avoids
+        # confusing short metadata labels with the review itself.
+        body_candidates: list[str] = []
+        for el in card.find_all(["blockquote", "p"]):
+            text = el.get_text(" ", strip=True)
+            if len(text) >= 20:
+                body_candidates.append(text)
+        if not body_candidates:
+            continue
+        content = max(body_candidates, key=len)
+
+        # If the page renders the same card twice for responsive layouts, stable hash
+        # IDs plus downstream dedupe collapse those duplicates.
+        basis = "|".join([author, title, content, updated])
+        review_id = "web-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+        key = hashlib.sha1((title + "|" + content).encode("utf-8")).hexdigest()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        reviews.append({
+            "review_id": review_id,
+            "rating": rating,
+            "title": title,
+            "content": content,
+            "author": author,
+            "version": "",
+            "updated": updated,
+            "country": "us",
+            "source": source_url,
+        })
+
+    return reviews
+
+
+def _collect_store_page_reviews(
+    session: requests.Session,
+    app_id: str,
+    pages: int,
+) -> CollectionResult:
+    """Last-resort live fallback using Apple's own public review page.
+
+    Apple began returning empty legacy customer-review RSS shells for many apps
+    in 2026. The public ?see-all=reviews page still server-renders review content.
+    We parse structured hydration JSON first and semantic HTML second, clearly
+    label this source, and never fabricate missing fields such as app version.
+    """
+    url = f"https://apps.apple.com/us/app/id{app_id}?see-all=reviews"
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": "https://apps.apple.com/",
+    }
+    response = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+    response.raise_for_status()
+    source_url = response.url
+    reviews = _extract_reviews_from_page_html(response.text, source_url)
+
+    # Keep the UI's page control meaningful as an analysis-size cap even though the
+    # HTML fallback is not an RSS page API. One logical page ~= 20 review rows.
+    cap = max(20, min(int(pages), 10) * 20)
+    reviews = reviews[:cap]
+    warnings = [
+        "Apple's legacy public customer-review RSS returned no rows. "
+        "Used Apple's public U.S. App Store ?see-all=reviews page as a documented fallback "
+        "(structured hydration JSON first, semantic HTML second).",
+        "The HTML fallback may expose fewer reviews and may omit app-version metadata; "
+        "those fields are left blank rather than inferred.",
+    ]
+    if not reviews:
+        warnings.append("Apple review page loaded but no review cards/structured review objects could be parsed.")
+    return CollectionResult(reviews=reviews, warnings=warnings, source_urls=[source_url])
 
 def _extract_media_api_token(page_html: str) -> str:
     """Extract an Apple web Media API token from several known page shapes.
@@ -479,14 +756,14 @@ def _collect_amp_reviews(
 
 
 def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.6) -> CollectionResult:
-    """Collect US App Store reviews with a two-stage Apple-hosted strategy.
+    """Collect U.S. App Store reviews with layered, source-transparent fallbacks.
 
-    1) Try Apple's legacy customer-review RSS JSON feed because it is simple and
-       unauthenticated when it works.
-    2) If page 1 is an empty RSS shell, automatically use the JSON reviews API
-       used by apps.apple.com itself. A temporary Apple Media API token is
-       extracted from Apple-hosted page configuration; no review text is scraped
-       from visible page HTML.
+    1) Try Apple's legacy customer-review RSS JSON/XML feed.
+    2) If RSS is an empty shell, use Apple's public ?see-all=reviews page,
+       preferring structured hydration JSON and then semantic review-card HTML.
+    3) Keep the historical Media API token/browser path as a final optional fallback.
+
+    No missing review rows or fields are fabricated.
     """
     pages = max(1, min(int(pages), 10))
     session = requests.Session()
@@ -552,13 +829,41 @@ def collect_us_reviews(app_id: str, pages: int = 3, sleep_seconds: float = 0.6) 
             if page == 1:
                 warnings.append(
                     "Legacy Apple RSS page 1 was empty in JSON and XML forms "
-                    f"({'; '.join(failures + xml_failures)}). Trying Apple structured web review API next."
+                    f"({'; '.join(failures + xml_failures)}). Trying the public App Store review page fallback next."
                 )
-                amp = _collect_amp_reviews(session, app_id, pages, sleep_seconds)
-                return CollectionResult(
-                    reviews=amp.reviews,
-                    warnings=warnings + amp.warnings,
-                    source_urls=source_urls + amp.source_urls,
+                try:
+                    web = _collect_store_page_reviews(session, app_id, pages)
+                    if web.reviews:
+                        return CollectionResult(
+                            reviews=web.reviews,
+                            warnings=warnings + web.warnings,
+                            source_urls=source_urls + web.source_urls,
+                        )
+                    warnings.extend(web.warnings)
+                    source_urls.extend(web.source_urls)
+                except Exception as exc:
+                    warnings.append(f"Public App Store review page fallback failed: {type(exc).__name__}: {exc}")
+
+                # Keep the historical Media API attempt as a final optional fallback.
+                # It may work on some storefront/browser combinations, but current
+                # App Store builds no longer guarantee a capturable token/request.
+                try:
+                    amp = _collect_amp_reviews(session, app_id, pages, sleep_seconds)
+                    if amp.reviews:
+                        return CollectionResult(
+                            reviews=amp.reviews,
+                            warnings=warnings + amp.warnings,
+                            source_urls=source_urls + amp.source_urls,
+                        )
+                    warnings.extend(amp.warnings)
+                    source_urls.extend(amp.source_urls)
+                except Exception as exc:
+                    warnings.append(f"Optional Apple Media API fallback failed: {type(exc).__name__}: {exc}")
+
+                raise ReviewInputError(
+                    "Apple live collection returned no review rows. "
+                    "The legacy RSS feed was empty and the public review-page/Media API fallbacks did not yield rows. "
+                    "Use import mode if Apple changes the public surface again."
                 )
             warnings.append(
                 f"Legacy RSS page {page} returned no entries "

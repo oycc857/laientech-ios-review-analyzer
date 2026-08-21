@@ -160,3 +160,34 @@ def test_live_collector_uses_amp_api_when_rss_is_empty(monkeypatch):
     assert result.reviews[0]["country"] == "us"
     assert "amp-api.apps.apple.com" in result.reviews[0]["source"]
     assert any("web Media API" in w for w in result.warnings)
+
+
+def test_extract_reviews_from_server_rendered_app_store_html():
+    from core.reviews import _extract_reviews_from_page_html
+
+    html = """
+    <html><body>
+      <section>
+        <div class="review-card">
+          <h3>Timer problem</h3>
+          <span class="stars" aria-label="2 out of 5 stars"></span>
+          <time datetime="2026-08-20T10:00:00Z">08/20/2026</time>
+          <span class="review-author">RealUser</span>
+          <p>The workout timer freezes after I pause and resume a session.</p>
+        </div>
+        <div class="review-card">
+          <h3>Good workouts</h3>
+          <span class="stars" aria-label="5 out of 5 stars"></span>
+          <time datetime="2026-08-19T10:00:00Z">08/19/2026</time>
+          <span class="review-author">AnotherUser</span>
+          <p>The short beginner workouts are easy to fit into my schedule and feel useful.</p>
+        </div>
+      </section>
+    </body></html>
+    """
+    rows = _extract_reviews_from_page_html(html, "https://apps.apple.com/us/app/id839285684?see-all=reviews")
+    assert len(rows) == 2
+    assert rows[0]["title"] == "Timer problem"
+    assert rows[0]["rating"] == 2
+    assert rows[0]["author"] == "RealUser"
+    assert rows[0]["review_id"].startswith("web-")

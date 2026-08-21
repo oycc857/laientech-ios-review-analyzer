@@ -18,13 +18,13 @@ def main() -> int:
 
     app_id = extract_app_id(args.url)
     print(f"App ID: {app_id}")
-    print("Trying Apple live collector (RSS JSON -> RSS XML -> web Media API/browser fallback)...")
+    print("Trying Apple live collector (RSS JSON -> RSS XML -> App Store review page -> optional Media API fallback)...")
     try:
         result = collect_us_reviews(app_id, pages=args.pages, sleep_seconds=0.2)
     except ReviewInputError as exc:
         print("\nLIVE COLLECTION FAILED")
         print(f"Reason: {exc}")
-        print("\nTip: the browser fallback uses installed Microsoft Edge/Chrome and does not scrape visible review cards.")
+        print("\nTip: this version falls back to Apple's public ?see-all=reviews page when RSS is empty.")
         print("Run: .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
         return 1
     except Exception as exc:

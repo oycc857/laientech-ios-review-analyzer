@@ -36,7 +36,7 @@ with st.sidebar:
         value="Focus on actionable usability and subscription-friction problems. Keep the update plan small.",
         height=100,
     )
-    pages = st.slider("Live review pages", min_value=1, max_value=10, value=3, help="Apple's public RSS feed is usually capped at 10 pages.")
+    pages = st.slider("Live review pages", min_value=1, max_value=10, value=3, help="The app uses up to 10 logical review batches; when RSS is unavailable the public review-page fallback may return fewer rows.")
     uploaded = st.file_uploader("Optional review dataset (.csv / .json)", type=["csv", "json"])
     use_cached_demo = st.checkbox("Use bundled cached demo", value=False, help="Useful when external network/API access is unavailable. The cache is clearly labeled and does not replace live processing.")
     model = st.text_input("OpenAI model", value=os.getenv("OPENAI_MODEL", "gpt-5-mini"))
@@ -72,7 +72,7 @@ if start:
             progress.progress(18)
             collected = collect_us_reviews(app_id, pages=pages)
             raw_reviews = collected.reviews
-            source_mode = "Apple US live reviews (legacy RSS with App Store web Media API fallback)"
+            source_mode = "Apple US live reviews (RSS with documented App Store review-page fallback)"
             logs.extend({"level": "warning", "message": w} for w in collected.warnings)
             if raw_reviews:
                 cache_file = ROOT / "sample_output" / f"last_live_reviews_{app_id}.csv"

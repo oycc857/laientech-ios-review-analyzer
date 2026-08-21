@@ -11,7 +11,7 @@ The app is implemented in **Streamlit** so the whole workflow is visible in one 
 ## 1. What is implemented
 
 - Input a valid App Store URL and extract its app ID.
-- Collect **U.S. storefront** reviews with an Apple-hosted two-stage collector: legacy review RSS first, then the App Store web Media API if RSS returns an empty shell.
+- Collect **U.S. storefront** reviews with layered Apple-hosted collection: legacy review RSS first; if Apple returns an empty RSS shell, fall back to the public `?see-all=reviews` page (structured hydration data first, semantic review cards second).
 - Import evaluator-provided **CSV or JSON** review datasets.
 - Normalize fields, remove empty/invalid rows, deduplicate by ID and normalized text.
 - Use an LLM at runtime for **dynamic topic discovery and evidence-grounded analysis**.
@@ -92,45 +92,48 @@ If external network/model access is unavailable, select **Use bundled cached dem
 
 ### Live path
 
-The collector is fixed to the **U.S. storefront** and uses two Apple-hosted strategies.
+The collector is fixed to the **U.S. storefront** and uses layered Apple-hosted strategies.
 
-**Stage A — legacy customer-review RSS JSON.** The app first tries a bounded set of historical Apple RSS URL shapes, for example:
+**Stage A — legacy customer-review RSS JSON/XML.** The app first tries a bounded set of historical Apple RSS URL shapes, for example:
 
 ```text
 https://itunes.apple.com/us/rss/customerreviews/id={app_id}/sortBy=mostRecent/page={page}/json
 ```
 
-Apple can now return an HTTP 200 response whose feed contains zero review entries even when the App Store page visibly has reviews. The app therefore treats an empty page 1 as a collector failure, not as proof that the app has zero reviews.
+In 2026 Apple can return HTTP 200 with an empty review feed for apps that clearly have public reviews. The collector therefore treats an empty page 1 as a source failure, not as evidence that the app has zero reviews.
 
-**Stage B — App Store web Media API fallback.** If all RSS variants return an empty page 1, the collector automatically switches to the JSON review endpoint used by the App Store web experience:
+**Stage B — public App Store review page fallback.** If JSON/XML RSS is empty, the collector requests:
 
 ```text
-https://amp-api.apps.apple.com/v1/catalog/us/apps/{app_id}/reviews
+https://apps.apple.com/us/app/id{app_id}?see-all=reviews
 ```
 
-That endpoint requires Apple's temporary web Media API bearer token. The collector obtains the token from the percent-encoded `web-experience-app/config/environment` metadata embedded in an Apple-hosted App Store page, then requests review JSON with pagination. Review text is **not** scraped from visible review cards in page HTML.
+The parser first looks for structured review objects in Apple page hydration/bootstrap JSON. If none are present, it parses semantic server-rendered review cards (title, review text, rating accessibility label, author/date where available). Duplicate responsive-layout copies are deterministically collapsed. Missing fields such as app version are left blank rather than inferred.
+
+**Stage C — optional historical Media API fallback.** The code retains a best-effort attempt at Apple's internal web review API only after the public page fallback. Current App Store builds no longer consistently expose/call that API in a way a local collector can reuse, so the project does not depend on it for the normal path.
 
 The implementation:
 
 - keeps the storefront fixed to `us`;
-- caps the user-selected depth at 10 logical pages;
-- records the exact Apple endpoint URL in each review's `source`;
-- adds a short delay between live page requests;
-- refreshes the Media API token once on 401/403;
-- exposes RSS fallback, token/API failures, empty pages and other limitations in the UI;
+- caps the user-selected depth at 10 logical batches;
+- records the exact Apple source URL in every review row;
+- deduplicates review rows before analysis;
+- exposes source fallbacks, empty feeds, parsing limits and other failures in the UI;
 - stops rather than fabricating reviews if all live strategies fail.
 
 ### Why this method
 
-The assessment must work with arbitrary third-party App Store links, so the official App Store Connect Customer Reviews API is not generally usable: it requires App Store Connect authorization for apps owned by the authenticated developer. The web Media API fallback is an undocumented Apple internal endpoint and may change without notice, so the project treats it as a best-effort live source and keeps CSV/JSON import plus a clearly labeled cached demo as resilience paths.
+The assessment must work with arbitrary third-party App Store links. Apple's official App Store Connect Customer Reviews API is intended for apps owned by the authenticated developer, so it cannot generally be used for an arbitrary evaluator-supplied competitor app. The project therefore prefers Apple's public review feed, but transparently falls back to Apple's own public U.S. review page when that legacy feed is empty. CSV/JSON import remains available for evaluator-provided datasets.
+
+This is intentionally **not an HTML-only collector**: RSS JSON/XML is the first path, and the HTML path is a documented resilience fallback for the 2026 empty-feed behavior.
 
 ### Limitations
 
-- Both the legacy RSS feed and the App Store web Media API are not stable public contracts for competitor-review extraction.
-- Review coverage is storefront-specific and may be limited.
-- Apple can throttle or alter these endpoints.
-- The web Media API token is temporary and is fetched at runtime.
-- A live collection failure never triggers fabricated reviews or fabricated conclusions.
+- Apple's legacy RSS review feed is undocumented and currently unreliable for some apps/storefronts.
+- The public review page may expose fewer rows than the old RSS pagination and may omit app-version metadata.
+- Apple can redesign its server-rendered page or throttle requests.
+- The application records the source mode and does not fabricate unavailable reviews or metadata.
+- For reproducible evaluation when live Apple access is constrained, use the documented CSV/JSON import or the clearly labeled cached demo.
 
 ## 5. Import format
 
@@ -289,6 +292,4 @@ This keeps the project easy to explain and avoids unnecessary architecture for a
 
 ### Live collection fallback note (2026)
 
-Apple's legacy customer-review RSS can return an empty 200 response for some apps/IPs. The collector therefore tries JSON RSS, XML RSS, and then the structured review request used by the App Store web application. If the HTML no longer exposes the short-lived Media API token, the project uses Playwright with an installed Microsoft Edge/Chrome browser to observe Apple's own structured `/reviews` request and reuse its authorization. It does **not** parse visible review-card text from the DOM.
-
-On Windows, Edge is normally already installed; `pip install -r requirements.txt` installs the Playwright Python driver.
+Apple's legacy customer-review RSS can return an empty HTTP 200 response for apps that still show public reviews. This project first tests RSS JSON/XML, then falls back to Apple's public `?see-all=reviews` response. The page fallback prefers structured hydration JSON and only then parses semantic server-rendered review cards. The UI and logs make that fallback explicit so reviewers can distinguish source behavior from model-generated analysis.
